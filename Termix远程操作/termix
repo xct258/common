@@ -17,7 +17,7 @@ const http = require('http');
 const https = require('https');
 const WebSocket = require('ws');
 
-const VERSION = '1.2.0';
+const VERSION = '1.3.0';
 const DEFAULT_URL = 'https://termix.xct258.top';
 
 const BEGIN = '__TMX_BEGIN__';
@@ -26,6 +26,11 @@ const END = '__TMX_END__';
 // 这样 PTY 回显的那一行和被解析的标记行不同，回显不会污染结果。
 const BEGIN_W = '__TMX_"BEG"IN__';
 const END_W = '__TMX_"EN"D__';
+
+// 远端 shell 探测标记（与输出标记分开，且用整行精确匹配避免撞上命令回显）
+const PROBE_BEGIN = '__TMX_PROBE_BEGIN__';
+const PROBE_END = '__TMX_PROBE_END__';
+const SHELLS = ['auto', 'posix', 'powershell', 'cmd'];
 
 const REQUEST_TIMEOUT = 30; // API 请求超时（秒）
 const MAX_OUTPUT = 32 * 1024 * 1024; // 输出缓冲上限
@@ -145,6 +150,7 @@ const strip = s =>
   s
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '') // OSC
     .replace(/\x1b[P^_][^\x1b]*(?:\x1b\\)?/g, '') // DCS / PM / APC
+    .replace(/\x1b\[\d+;\d+H/g, '\n') // 光标定位到某行（Windows ConPTY 常用来换行，直接删会把两行粘在一起）
     .replace(/\x1b\[[0-9;?<=>]*[ -/]*[@-~]/g, '') // CSI
     .replace(/\x1b[@-Z\\-_()#%][0-9A-Za-z]?/g, '') // 其它两字节转义
     .replace(/\r/g, '')
@@ -173,10 +179,98 @@ function parseOutput(text, typed = []) {
   while (lines.length && typed.includes(lines[0].trim())) lines.shift();
   // 标记本身的回显（带引号的写法）不应出现在结果里
   lines = lines.filter(l => !/__TMX_\s*"(BEG|EN)"/.test(l));
+  lines = lines.filter(l => !isWrapperEcho(l));
+  while (lines.length && lines[0].trim() === '') lines.shift();
   while (lines.length && lines[lines.length - 1].trim() === '') lines.pop();
 
   return { out: lines.join('\n'), code };
 }
+
+// Windows 包装器自身的命令行回显，不应出现在结果里
+const isWrapperEcho = l =>
+  /%TMX_[BE]%/.test(l) ||
+  /^\s*Write-Output\s+\(\s*'__TMX_'/.test(l) ||
+  /^\s*function prompt\s*\{\s*''\s*\}/.test(l) ||
+  /^\s*\[Console\]::(?:Input|Output)Encoding\s*=/.test(l) ||
+  /^\s*\$global:LASTEXITCODE\s*=/.test(l) ||
+  /^\s*\$tmx_ok\s*=\s*\$\?/.test(l) ||
+  /^\s*if\s*\(\s*\$LASTEXITCODE/.test(l) ||
+  /^\s*@echo off\s*$/.test(l) ||
+  /^\s*prompt \$h\s*$/.test(l) ||
+  /^\s*chcp 65001\s*>nul\s*$/i.test(l) ||
+  /^\s*set\s+"TMX_[BE]=__TMX_[BE]"\s*$/.test(l);
+
+// ---------------------------------------------------------------- 远端 shell
+
+function probeScript() {
+  // 一行行发，避免依赖某种 shell 的命令分隔符；各 shell 只执行自己认识的命令：
+  // - cmd 的 `ver` 输出包含 Microsoft Windows
+  // - PowerShell 的 Write-Output 输出 __PS__<主版本号>
+  // - POSIX 下上面的命令找不到，直接落到默认分支
+  return (
+    `echo ${PROBE_BEGIN}\n` +
+    'ver\n' +
+    'uname -s\n' +
+    'Write-Output "__PS__$($PSVersionTable.PSVersion.Major)"\n' +
+    `echo ${PROBE_END}\n`
+  );
+}
+
+const lineMarker = (text, marker) =>
+  text.split('\n').some(l => l.trimStart().startsWith(marker));
+
+// 从探测输出判断远端默认 shell。
+// Windows conhost 的 CSI 光标定位被 strip 掉后，提示符/输出的文字可能和标记挤在同一行，
+// 所以直接扫整段探测输出，而不是只看两个标记之间的行。
+function detectShell(text) {
+  if (/__PS__\d+/.test(text)) return 'powershell';
+  if (/microsoft windows/i.test(text)) return 'cmd';
+  return 'posix';
+}
+
+function buildScript(shell, command) {
+  if (shell === 'powershell') {
+    // 标记用字符串拼接，避免回显的命令行里出现完整的 __TMX_BEGIN__ / __TMX_END__:
+    return (
+      [
+        "function prompt { '' }",
+        '[Console]::InputEncoding = [System.Text.Encoding]::UTF8',
+        '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+        "Write-Output ('__TMX_' + 'BEGIN__')",
+        '$global:LASTEXITCODE = 0',
+        command,
+        '$tmx_ok = $?',
+        'if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { $tmx_code = $LASTEXITCODE } elseif ($tmx_ok) { $tmx_code = 0 } else { $tmx_code = 1 }',
+        "Write-Output ('__TMX_' + 'END__:' + $tmx_code)",
+      ].join('\n') + '\n'
+    );
+  }
+  if (shell === 'cmd') {
+    // 用变量拼标记，避免回显里出现完整标记；prompt $h 让提示符只输出退格符，会被 strip 清掉
+    return (
+      [
+        '@echo off',
+        'prompt $h',
+        'chcp 65001 >nul',
+        'set "TMX_B=__TMX_B"',
+        'set "TMX_E=__TMX_E"',
+        'echo %TMX_B%EGIN__',
+        command,
+        'echo %TMX_E%ND__:%ERRORLEVEL%',
+      ].join('\n') + '\n'
+    );
+  }
+  return (
+    'stty -echo 2>/dev/null; export TERM=dumb; PS1=; PS2=; PROMPT_COMMAND=;\n' +
+    `printf '%s\\n' ${BEGIN_W}\n` +
+    command +
+    '\n' +
+    `printf '%s:%s\\n' ${END_W} "$?"\n`
+  );
+}
+
+// PTY 的“回车”是 \r：Linux 终端会按 ICRNL 转成换行，Windows conhost 也只认 \r
+const toInput = script => script.replace(/\n/g, '\r');
 
 // ---------------------------------------------------------------- 执行
 
@@ -194,6 +288,8 @@ function run(hostConfig, command, opts) {
     let connected = false;
     let settled = false;
     let timer = null;
+    let shell = opts.shell || 'auto';
+    let stage = shell === 'auto' ? 'probe' : 'run';
 
     const finish = (err, result) => {
       if (settled) return;
@@ -266,13 +362,7 @@ function run(hostConfig, command, opts) {
         case 'connected': {
           if (connected) return;
           connected = true;
-          const script =
-            'stty -echo 2>/dev/null; export TERM=dumb; PS1=; PS2=; PROMPT_COMMAND=;\n' +
-            `printf '%s\\n' ${BEGIN_W}\n` +
-            command +
-            '\n' +
-            `printf '%s:%s\\n' ${END_W} "$?"\n`;
-          send({ type: 'input', data: script });
+          send({ type: 'input', data: toInput(stage === 'probe' ? probeScript() : buildScript(shell, command)) });
           return;
         }
         case 'data': {
@@ -282,9 +372,18 @@ function run(hostConfig, command, opts) {
             return finish(new Error(`输出超过 ${MAX_OUTPUT / 1024 / 1024}MB 上限，请缩小命令范围`));
           }
           if (!connected) return;
+          if (stage === 'probe') {
+            const text = strip(buffer);
+            if (!lineMarker(text, PROBE_END)) return;
+            shell = detectShell(text);
+            stage = 'run';
+            buffer = '';
+            send({ type: 'input', data: toInput(buildScript(shell, command)) });
+            return;
+          }
           if (!buffer.includes(END + ':')) return; // 快速跳过，避免每帧重扫
           const parsed = parseOutput(strip(buffer), typed);
-          if (parsed) finish(null, parsed);
+          if (parsed) finish(null, { ...parsed, shell });
           return;
         }
         case 'error':
@@ -321,8 +420,10 @@ function usage() {
       '选项:\n' +
       '  --trust          接受变更过的 host key\n' +
       '  --no-trust       强制拒绝变更过的 host key\n' +
-      '  --cred <id>      quick-connect 使用的凭据 id\n\n' +
+      '  --cred <id>      quick-connect 使用的凭据 id\n' +
+      '  --shell <type>   远端 shell：auto/posix/powershell/cmd（默认 auto 探测）\n\n' +
       '环境变量:\n' +
+      '  TERMIX_SHELL       远端 shell 类型（默认 auto）\n' +
       '  TERMIX_TOKEN       API Key（默认读 ~/.termix-token）\n' +
       '  TERMIX_TOKEN_FILE  令牌文件路径\n' +
       '  TERMIX_URL         面板地址（默认 ' + DEFAULT_URL + '）\n' +
@@ -360,6 +461,7 @@ async function cmdLs(args) {
 async function cmdRun(args) {
   let trust = envBool('TERMIX_TRUST');
   let credId = null;
+  let shell = String(process.env.TERMIX_SHELL || 'auto').trim().toLowerCase() || 'auto';
 
   while (args.length) {
     const a = args[0];
@@ -371,12 +473,19 @@ async function cmdRun(args) {
     args.shift();
     if (a === '--trust') trust = true;
     else if (a === '--no-trust') trust = false;
-    else if (a === '--cred' || a === '--credential') {
+    else if (a === '--shell') {
+      const v = args.shift();
+      if (!v) die('--shell 需要参数：auto / posix / powershell / cmd', 2);
+      shell = v.trim().toLowerCase();
+    } else if (a === '--cred' || a === '--credential') {
       const v = args.shift();
       if (!v || !/^\d+$/.test(v)) die('--cred 后面要跟数字凭据 id，例如：termix run --cred 2 192.168.1.10 "id"', 2);
       credId = Number(v);
-    } else die(`未知参数 ${a}（支持 --trust / --no-trust / --cred <id> / --）`, 2);
+    } else die(`未知参数 ${a}（支持 --trust / --no-trust / --shell <type> / --cred <id> / --）`, 2);
   }
+  if (shell === 'pwsh') shell = 'powershell';
+  if (shell === 'sh' || shell === 'bash') shell = 'posix';
+  if (!SHELLS.includes(shell)) die(`未知 shell 类型 ${shell}（支持 auto / posix / powershell / cmd）`, 2);
 
   const target = args.shift();
   const command = args.join(' ');
@@ -425,7 +534,7 @@ async function cmdRun(args) {
   }
 
   const timeoutSec = envNum('TERMIX_TIMEOUT', 60);
-  const { out, code } = await execOnHost(hostConfig, command, { timeoutSec, trust });
+  const { out, code } = await execOnHost(hostConfig, command, { timeoutSec, trust, shell });
   if (out) process.stdout.write(out + '\n');
   // 不要用 process.exit：管道里的大段输出会被截断
   process.exitCode = code;
@@ -484,7 +593,18 @@ async function main() {
   await cmdRun(argv);
 }
 
-module.exports = { strip, parseOutput, normalizeCode, cellWidth, padCol, wsUrl, baseUrl };
+module.exports = {
+  strip,
+  parseOutput,
+  normalizeCode,
+  cellWidth,
+  padCol,
+  wsUrl,
+  baseUrl,
+  probeScript,
+  detectShell,
+  buildScript,
+};
 
 if (require.main === module) {
   main().catch(e => {

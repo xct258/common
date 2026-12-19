@@ -64,6 +64,7 @@ termix ls --json                            # 同上，输出 JSON（给脚本/A
 termix run <id|名称|IP> "<命令>"             # 已登记主机
 termix run --cred <凭据id> <IP> "<命令>"      # 未登记主机（quick-connect，不写库）
 termix run --trust <目标> "<命令>"            # 接受变更过的 host key
+termix run --shell cmd <目标> "<命令>"        # 强制指定远端 shell（auto/posix/powershell/cmd）
 termix upload <id|名称|IP> <文件> [目录] [名称] # 通过 File Manager 插件上传
 termix --help                               # 用法
 ```
@@ -114,10 +115,29 @@ Authorization: Bearer <Termix API Key>
 | `TERMIX_URL` | `https://termix.xct258.top` | 面板地址，支持 `http`/`https` 和子路径 |
 | `TERMIX_TIMEOUT` | `60` | 单条命令超时（秒） |
 | `TERMIX_TRUST` | 空 | `1`/`true` 时等价于始终加 `--trust` |
+| `TERMIX_SHELL` | `auto` | 远端 shell：`auto`/`posix`/`powershell`/`cmd` |
 | `TERMIX_PORT` | `22` | `--cred` 模式的 SSH 端口 |
 | `TERMIX_USER` | `root` | `--cred` 模式的用户名 |
 
 命令通过完整 PTY 执行，支持多行、管道和 `&&`；本地退出码等于远端命令的退出码（归一化到 0–255）。
+
+### 远端 Windows（PowerShell / cmd）
+
+`termix run` 默认会先发一段探测命令自动判断远端 shell：
+
+- Linux/macOS 的 POSIX shell：用原来的 `stty` + `printf` 标记方式
+- Windows PowerShell：输出 `__TMX_BEGIN__` / `__TMX_END__:<code>`，退出码取 `$LASTEXITCODE` / `$?`
+- Windows cmd.exe：用 `%ERRORLEVEL%` 取退出码，并切到 UTF-8 代码页
+
+Windows 主机上直接写对应 shell 的命令即可：
+
+```bash
+termix run 11500-1 'hostname & ver & whoami'          # cmd
+termix run 11500-1 'Get-Volume | Format-Table'        # 默认是 PowerShell 的主机
+termix run --shell powershell 11500-1 'Get-Date'      # 默认是 cmd 时强制走 PowerShell
+```
+
+如果自动探测的结果不是你以为的 shell（例如 SSH 默认 shell 较特殊），用 `--shell` 或 `TERMIX_SHELL` 显式指定。
 
 ## Windows
 
@@ -171,7 +191,7 @@ node .\termix run pve-1 "df -h"
 node "%~dp0termix" %*
 ```
 
-命令最终由远端 POSIX shell 解析。PowerShell 里建议用单引号，避免 `$` 被本地展开：
+命令最终由远端默认 shell 解析（Linux/macOS 为 POSIX shell，Windows 会自动识别 PowerShell 或 cmd.exe）。本地 PowerShell 里建议用单引号，避免 `$` 被本地展开：
 
 ```powershell
 node .\termix run pve-1 'echo $HOME; uname -a'
