@@ -129,15 +129,20 @@ Authorization: Bearer <Termix API Key>
 - Windows PowerShell：输出 `__TMX_BEGIN__` / `__TMX_END__:<code>`，退出码取 `$LASTEXITCODE` / `$?`
 - Windows cmd.exe：用 `%ERRORLEVEL%` 取退出码，并切到 UTF-8 代码页
 
-Windows 主机上直接写对应 shell 的命令即可：
+Windows 主机上直接写对应默认 shell 的命令即可：
 
 ```bash
-termix run 11500-1 'hostname & ver & whoami'          # cmd
-termix run 11500-1 'Get-Volume | Format-Table'        # 默认是 PowerShell 的主机
-termix run --shell powershell 11500-1 'Get-Date'      # 默认是 cmd 时强制走 PowerShell
+termix run 11500-1 'hostname & ver & whoami'          # 默认 shell 是 cmd
+termix run 11500-1 'Get-Volume | Format-Table'        # 默认 shell 是 PowerShell 的主机
 ```
 
-如果自动探测的结果不是你以为的 shell（例如 SSH 默认 shell 较特殊），用 `--shell` 或 `TERMIX_SHELL` 显式指定。
+默认 shell 是 cmd 的 Windows 主机也可以调用 PowerShell（注意本地用单引号，避免 `$` 被本地展开）：
+
+```bash
+termix run 11500-1 'powershell -NoProfile -Command "Get-Date; $PSVersionTable.PSVersion"'
+```
+
+`--shell` / `TERMIX_SHELL` 只在自动探测判错、需要直接按指定默认 shell 包装脚本时使用（例如 `--shell posix`、`--shell cmd`）；它不是“在 cmd 主机上启动 PowerShell”的开关。
 
 ## Windows
 
