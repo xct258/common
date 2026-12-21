@@ -3,6 +3,8 @@
 本机不在用户内网，`192.168.50.0/24` 只能经 Termix（跑在 `192.168.50.4`）中转。
 所有远程操作走 `termix` 命令，不要自己拼 WebSocket 请求；文件上传走 `termix upload`。
 
+> **本机 Docker 优先**：当前 opencode 容器运行在 `o1-debian-1`，已挂载宿主 `/var/run/docker.sock`、`/usr/bin/docker` 和 Docker Compose 插件。对 o1 本机的 Docker 操作直接用本地 `docker`，不要绕 `termix run o1-debian-1 ...`。Termix 只用于其他主机（如 o1-debian-2、NAS、PVE）或确实需要远程 SSH 的场景。
+
 - CLI：`~/.config/opencode/bin/termix`（`/usr/local/bin/termix` 已软链）
 - 上传：`~/.config/opencode/bin/termix-upload`（`/usr/local/bin/termix-upload` 已软链）
 - 令牌：`~/.termix-token`（600）。缺失时向用户要，不要写进任何仓库
@@ -28,6 +30,21 @@ termix upload <id|名称|IP> <文件> [目录] [名称] # 通过 File Manager �
 `openssh-sftp-server`；大于 2MB 的文件会自动按 512KB 分块，避免 Cloudflare 524。
 上传速度受 Termix 服务器到目标主机的链路限制，大文件优先考虑局域网中转。
 
+## 本机 Docker 与 Termix 的边界
+
+- **o1 本机 Docker 操作**（`docker ps/exec/logs/images/compose` 等）：直接使用当前容器里的 `docker`，例如 `docker exec stream-archive ...`、`docker logs stream-archive`。不要用 `termix run o1-debian-1` 执行这些命令。
+- **o1 宿主机文件操作**（`/home/xct258/...`）：优先 `docker exec` 使用容器已有挂载；不在挂载里的目录用临时 helper 容器处理：
+
+  ```bash
+  docker run --rm -v /home/xct258/docker/stream-archive:/home/xct258/docker/stream-archive \
+    --entrypoint sh xct258/stream-archive:local-34ffaa2 -c 'cat /home/.../docker-compose.yml'
+  ```
+
+- **用 helper 容器运行 `docker compose`**：项目目录必须挂载到 helper 内**相同的绝对路径**，并同时挂载 `/var/run/docker.sock`、宿主 `/usr/bin/docker:/usr/local/bin/docker:ro` 和 `/usr/libexec/docker/cli-plugins:/usr/libexec/docker/cli-plugins:ro`。如果 helper 内路径与宿主机不同，compose 解析出的 bind mount 源路径会指向错误位置。
+- **Termix 只用于远程主机**：o1-debian-2、NAS、PVE 等本机无法直接访问的机器，或者远程 SSH 命令 / `termix upload` 文件传输。
+- **重启/重建容器前**必须先检查是否正在录制、压制或上传（`ffmpeg` / `biliup` / 任务状态）；正在运行时不要重启，等任务结束或安排延后。
+- **长任务不要阻塞在 Termix 前台会话**：构建、下载、压测用 `setsid`/`nohup` 加日志，或本机 `docker` 后台执行；Termix 超时/断线会中断前台命令。
+
 ## 主机清单
 
 不在本文件维护。每次先 `termix ls` 现查现用，id、名称、地址、分组、凭据都以面板为准，不要凭记忆或历史对话里的旧 id 直接执行。
@@ -39,9 +56,12 @@ termix upload <id|名称|IP> <文件> [目录] [名称] # 通过 File Manager �
 3. **凭据明文不外泄。** 不要把 `quick-connect` 返回的 password/key 打印到对话或日志。
 4. **破坏性命令先确认。** 删除、重启、改网络、升级固件前必须问。
 5. 每次连接都会在 Termix 留审计日志，按管理员身份操作。
+6. **本机 Docker 不走 Termix。** 当前 opencode 容器已挂载 o1-debian-1 的 docker.sock，对 o1 本机 Docker 一律直接用本地 `docker`；Termix 只用于其他主机或远程 SSH/文件上传。
+7. **重启录制/处理容器前确认任务状态。** 有 encode/upload/录制在跑时先等完成，避免中断已进行数小时的任务。
 
 ## 环境事实（避免重复踩坑）
 
+- 当前 opencode 容器运行在 o1-debian-1，挂载了宿主 Docker socket、docker CLI 和 compose 插件；本机 Docker 操作不需要也不应该绕 Termix。
 - Termix WebSocket 只认 JWT：每次连接先 `POST /users/ws-ticket/api-key` 换 1 分钟票，CLI 已封装。
 - API key 拿不到凭据明文（`/credentials/:id/secret` 404）；终端由服务端代取密码。
 - OpenWrt/BusyBox：没有 `hostname`、`nproc`；用 `cat /proc/sys/kernel/hostname`、`grep -c ^processor /proc/cpuinfo`；包管理是 `apk`（25.x）。

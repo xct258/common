@@ -3,6 +3,10 @@
 用一条命令操作 [Termix](https://github.com/Termix-SSH/Termix) 里登记的服务器：列主机、跑命令、拿退出码，或通过 File Manager 插件上传文件。
 命令走 Termix 面板的 SSH 终端通道，内网机器不需要在本地暴露端口，也不需要本机保存私钥。
 
+> **适用范围**：Termix 用于访问本机无法直接到达的**远程**主机（如 o1-debian-2、NAS、PVE 等）或做远程 SSH/文件上传。如果当前机器本身已挂载 Docker socket（例如 o1-debian-1 上的 opencode 容器），本机 Docker 操作直接用本地 `docker`，不要绕 Termix；本机宿主机文件用 `docker exec` 或挂载同一路径的 helper 容器处理。
+>
+> 重启/更新容器前确认没有正在进行的录制、压制或上传任务。
+
 ## 文件
 
 | 文件 | 说明 |
